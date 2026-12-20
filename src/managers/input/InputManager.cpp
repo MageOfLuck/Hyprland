@@ -1800,6 +1800,9 @@ void CInputManager::onKeyboardMod(SP<IKeyboard> pKeyboard) {
         m_lastMods = ALLMODS;
     }
 
+    if (!DISALLOWACTION && PROTO::data && PROTO::data->dndActive())
+        PROTO::data->updateDndModifiers();
+
     if (USEIME) {
         IME->setKeyboard(pKeyboard);
         IME->sendMods(MODS.depressed, MODS.latched, MODS.locked, MODS.group);

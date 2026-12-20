@@ -1,4 +1,5 @@
 #include "DataDevice.hpp"
+#include "DndActions.hpp"
 #include <algorithm>
 #include "../../managers/SeatManager.hpp"
 #include "../../pointer/PointerManager.hpp"
@@ -23,6 +24,31 @@ CWLDataOfferResource::CWLDataOfferResource(SP<CWlDataOffer> resource_, SP<IDataS
 
     m_resource->setDestroy([this](CWlDataOffer* r) { PROTO::data->destroyResource(this); });
     m_resource->setOnDestroy([this](CWlDataOffer* r) { PROTO::data->destroyResource(this); });
+
+    m_resource->setSetActions([this](CWlDataOffer* r, uint32_t actions, uint32_t preferred) {
+        if (m_dead || !m_source || !m_action)
+            return;
+        if (actions & ~(DndActions::COPY | DndActions::MOVE | DndActions::ASK)) {
+            r->error(WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK, "Invalid destination action mask");
+            return;
+        }
+        if ((preferred & (preferred - 1)) || (preferred & ~actions)) {
+            r->error(WL_DATA_OFFER_ERROR_INVALID_ACTION, "Invalid preferred action");
+            return;
+        }
+
+        // Only ASK permits the destination to resolve the action after drop.
+        if (m_dropped && *m_action != DndActions::ASK)
+            return;
+        if (m_dropped && (!preferred || preferred == DndActions::ASK || !(preferred & m_source->actions()))) {
+            r->error(WL_DATA_OFFER_ERROR_INVALID_ACTION, "Expected a supported final action after ASK");
+            return;
+        }
+
+        m_destinationActions = actions;
+        m_preferredAction    = preferred;
+        updateAction();
+    });
 
     m_resource->setAccept([this](CWlDataOffer* r, uint32_t serial, const char* mime) {
         if (!m_source) {
@@ -69,18 +95,52 @@ CWLDataOfferResource::CWLDataOfferResource(SP<CWlDataOffer> resource_, SP<IDataS
     });
 
     m_resource->setFinish([this](CWlDataOffer* r) {
+        if (m_dead)
+            return;
+        if (m_action && (!m_dropped || *m_action == DndActions::NONE || *m_action == DndActions::ASK || !m_accepted)) {
+            r->error(WL_DATA_OFFER_ERROR_INVALID_FINISH, "Cannot finish an unresolved drop");
+            return;
+        }
         m_dead = true;
-        if (!m_source || !m_recvd || !m_accepted)
+        if (!m_source || (!m_action && !m_recvd) || !m_accepted)
             PROTO::data->abortDrag();
         else
             PROTO::data->completeDrag();
     });
 }
 
+void CWLDataOfferResource::updateAction() {
+    if (m_dead || !m_source || !m_action)
+        return;
+
+    // Once dropped, an ASK menu determines the result independently of the keyboard.
+    const auto mods = m_dropped ? Input::HL_MODIFIER_NONE : g_pInputManager->getModsFromAllKBs();
+    const auto action =
+        DndActions::chooseAction(m_source->actions(), m_destinationActions, m_preferredAction, bool(mods & Input::HL_MODIFIER_CTRL), bool(mods & Input::HL_MODIFIER_SHIFT));
+    if (action == *m_action)
+        return;
+    m_action = action;
+    m_source->sendDndAction(action);
+    if (!m_dropped)
+        m_resource->sendAction(action);
+}
+
+void CWLDataDeviceProtocol::updateDndModifiers() {
+    if (!m_dnd.currentSource)
+        return;
+
+    for (const auto& offer : m_offers) {
+        if (!offer->m_dead && !offer->m_dropped && offer->m_action && offer->m_source == m_dnd.currentSource)
+            offer->updateAction();
+    }
+}
+
 CWLDataOfferResource::~CWLDataOfferResource() {
     if (!m_source || !m_source->hasDnd() || m_dead)
         return;
 
+    if (m_action)
+        return;
     m_source->sendDndFinished();
 }
 
@@ -94,7 +154,9 @@ void CWLDataOfferResource::sendData() {
 
     const auto SOURCEACTIONS = m_source->actions();
 
-    if (m_resource->version() >= 3 && SOURCEACTIONS > 0) {
+    if (m_action)
+        m_resource->sendSourceActions(SOURCEACTIONS);
+    else if (m_resource->version() >= 3 && SOURCEACTIONS > 0) {
         m_resource->sendSourceActions(SOURCEACTIONS);
         if (SOURCEACTIONS & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
             m_resource->sendAction(WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
@@ -423,6 +485,11 @@ void CWLDataDeviceProtocol::destroyResource(CWLDataSourceResource* resource) {
 }
 
 void CWLDataDeviceProtocol::destroyResource(CWLDataOfferResource* resource) {
+    // Destroy without finish dismisses a pending ASK or abandons a dropped offer.
+    if (resource->m_dropped && !resource->m_dead && resource->m_source && resource->m_source == m_dnd.currentSource) {
+        resource->m_dead = true;
+        abortDrag();
+    }
     std::erase_if(m_offers, [&](const auto& other) { return other.get() == resource; });
 }
 
@@ -545,9 +612,16 @@ void CWLDataDeviceProtocol::onKeyboardFocus() {
 }
 
 void CWLDataDeviceProtocol::onDndPointerFocus() {
+    // The destination still owns its offer while completing a drop.
+    for (const auto& offer : m_offers) {
+        if (offer->m_dropped && !offer->m_dead && offer->m_source && offer->m_source == m_dnd.currentSource)
+            return;
+    }
     for (auto const& o : m_offers) {
         if (o->m_source && !o->m_source->hasDnd())
             continue;
+        if (!o->m_dead && o->m_source && o->m_action && *o->m_action != DndActions::NONE)
+            o->m_source->sendDndAction(DndActions::NONE);
         o->m_dead = true;
     }
 
@@ -690,6 +764,9 @@ void CWLDataDeviceProtocol::updateDrag() {
             m_offers.pop_back();
             return;
         }
+        // Native v3 offers wait for the destination's set_actions. Leave legacy and X11 offers alone.
+        if (WL->m_resource->version() >= 3 && m_dnd.currentSource->type() == DATA_SOURCE_TYPE_WAYLAND && m_dnd.currentSource->actions())
+            OFFER->m_action = DndActions::NONE;
         OFFER->m_source = m_dnd.currentSource;
         OFFER->m_self   = OFFER;
         offer           = OFFER;
@@ -747,6 +824,12 @@ void CWLDataDeviceProtocol::dropDrag() {
         return;
     }
 
+    for (const auto& offer : m_offers) {
+        if (!offer->m_dead && offer->m_source == m_dnd.currentSource && offer->m_action) {
+            offer->m_dropped = true;
+            break;
+        }
+    }
     m_dnd.focusedDevice->sendDrop();
 
 #ifndef NO_XWAYLAND
@@ -774,6 +857,9 @@ bool CWLDataDeviceProtocol::wasDragSuccessful() {
     for (auto const& o : m_offers) {
         if (o->m_dead || o->m_source != m_dnd.currentSource)
             continue;
+
+        if (o->m_action)
+            return o->m_accepted && *o->m_action != DndActions::NONE;
 
         if (o->m_recvd || o->m_accepted)
             return true;
@@ -817,8 +903,13 @@ void CWLDataDeviceProtocol::abortDrag() {
         m_dnd.focusedDevice->sendLeave();
     }
 
-    if (m_dnd.currentSource)
+    if (m_dnd.currentSource) {
+        for (const auto& offer : m_offers) {
+            if (offer->m_action && offer->m_source == m_dnd.currentSource)
+                offer->m_dead = true;
+        }
         m_dnd.currentSource->cancelled();
+    }
 
     m_dnd.focusedDevice.reset();
     m_dnd.currentSource.reset();

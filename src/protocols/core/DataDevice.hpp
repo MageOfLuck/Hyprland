@@ -36,20 +36,25 @@ class CWLDataOfferResource : public IDataOffer {
     CWLDataOfferResource(SP<CWlDataOffer> resource_, SP<IDataSource> source_);
     ~CWLDataOfferResource();
 
-    bool                             good();
-    void                             sendData();
+    bool                                             good();
+    void                                             sendData();
 
-    virtual eDataSourceType          type();
-    virtual SP<CWLDataOfferResource> getWayland();
-    virtual SP<CX11DataOffer>        getX11();
-    virtual SP<IDataSource>          getSource();
+    virtual eDataSourceType                          type();
+    virtual SP<CWLDataOfferResource>                 getWayland();
+    virtual SP<CX11DataOffer>                        getX11();
+    virtual SP<IDataSource>                          getSource();
 
-    WP<IDataSource>                  m_source;
-    WP<CWLDataOfferResource>         m_self;
+    WP<IDataSource>                                  m_source;
+    WP<CWLDataOfferResource>                         m_self;
 
-    bool                             m_dead     = false;
-    bool                             m_accepted = false;
-    bool                             m_recvd    = false;
+    bool                                             m_dead     = false;
+    bool                                             m_accepted = false;
+    bool                                             m_recvd    = false;
+    bool                                             m_dropped  = false;
+    std::optional<wl_data_device_manager_dnd_action> m_action;
+    void                                             updateAction();
+    uint32_t                                         m_destinationActions = 0;
+    uint32_t                                         m_preferredAction    = 0;
 
   private:
     SP<CWlDataOffer> m_resource;
@@ -150,6 +155,7 @@ class CWLDataDeviceProtocol : public IWaylandProtocol {
 
     // called on an escape key pressed, for moments where it gets stuck
     void abortDndIfPresent();
+    void updateDndModifiers();
 
   private:
     void destroyResource(CWLDataDeviceManagerResource* resource);
